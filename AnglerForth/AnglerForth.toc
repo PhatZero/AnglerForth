@@ -1,0 +1,8 @@
+## Interface: 16001
+## Title: AnglerForth
+## Notes: One key to cast and reel in, with fishing-only audio and auto loot.
+## Author: AnglerForth
+## Version: 0.3.0-alpha
+## IconTexture: Interface\Icons\Trade_Fishing
+## SavedVariables: AnglerForthDB
+Core.lua
