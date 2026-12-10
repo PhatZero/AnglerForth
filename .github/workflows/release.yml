@@ -1,0 +1,124 @@
+name: AnglerForth Forever Build and Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      publish_github:
+        description: Publish the QA-approved ZIP to GitHub Releases
+        type: boolean
+        default: false
+      curseforge:
+        description: Also submit the QA-approved release to CurseForge
+        type: boolean
+        default: false
+      changelog:
+        description: Player-facing Markdown release notes
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: anglerforth-forever-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.package.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Lua 5.1
+        run: sudo apt-get update && sudo apt-get install -y lua5.1
+      - name: Validate and package
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^## Version: //p' AnglerForth/AnglerForth.toc | tr -d '\r')
+          [[ "$version" =~ ^([0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta)(\.[0-9]+)?)?|[0-9]+\.[0-9]+b[1-9][0-9]*)$ ]]
+          grep -Fx '## Interface: 16001' AnglerForth/AnglerForth.toc
+          grep -Fx "local VERSION = \"$version\"" AnglerForth/Core.lua
+          find AnglerForth -name '*.lua' -print0 | xargs -0 -n1 luac5.1 -p
+          bash -n scripts/upload-forever.sh
+          mkdir -p dist stage
+          cp -r AnglerForth stage/
+          cp README.md stage/AnglerForth/README.txt
+          (cd stage && zip -qr "../dist/AnglerForth-$version.zip" AnglerForth)
+          unzip -t "dist/AnglerForth-$version.zip"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AnglerForth-Forever-${{ steps.package.outputs.version }}
+          path: dist/*.zip
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_github && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: AnglerForth-Forever-${{ needs.build.outputs.version }}
+          path: dist
+      - name: Publish tested ZIP
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+          CHANGELOG: ${{ inputs.changelog }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="dist/AnglerForth-$VERSION.zip"
+          tag="forever-$VERSION"
+          [[ -f "$archive" ]]
+          if git ls-remote --exit-code origin "refs/tags/$tag" >/dev/null; then
+            git fetch origin "refs/tags/$tag:refs/tags/$tag"
+            [[ "$(git rev-list -n 1 "$tag")" == "$GITHUB_SHA" ]] || {
+              echo "Version already belongs to another commit; bump the version." >&2
+              exit 1
+            }
+          fi
+          if gh release view "$tag" >/dev/null 2>&1; then
+            existing=$(mktemp -d)
+            gh release download "$tag" --pattern "$(basename "$archive")" --dir "$existing"
+            mkdir -p "$existing/current" "$existing/released"
+            unzip -q "$archive" -d "$existing/current"
+            unzip -q "$existing/$(basename "$archive")" -d "$existing/released"
+            diff -qr "$existing/current" "$existing/released"
+          else
+            flags=()
+            if [[ "$VERSION" == *alpha* || "$VERSION" == *beta* || "$VERSION" == *b* ]]; then flags+=(--prerelease); fi
+            notes=(--generate-notes)
+            if [[ -n "$CHANGELOG" ]]; then
+              printf '%s\n' "$CHANGELOG" > "$RUNNER_TEMP/notes.md"
+              notes=(--notes-file "$RUNNER_TEMP/notes.md")
+            fi
+            gh release create "$tag" "$archive" --target "$GITHUB_SHA" --title "AnglerForth $VERSION (Forever)" "${flags[@]}" "${notes[@]}"
+          fi
+      - name: Publish to CurseForge when explicitly requested
+        if: inputs.curseforge
+        shell: bash
+        env:
+          CURSEFORGE_TOKEN: ${{ secrets.CURSEFORGE_TOKEN }}
+          CURSEFORGE_PROJECT_ID: ${{ vars.CURSEFORGE_PROJECT_ID }}
+          CHANGELOG: ${{ inputs.changelog }}
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$CHANGELOG" ]]; then
+            CHANGELOG=$(gh release view "forever-$VERSION" --json body --jq .body)
+            export CHANGELOG
+          fi
+          bash scripts/upload-forever.sh "dist/AnglerForth-$VERSION.zip"
